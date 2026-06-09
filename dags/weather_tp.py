@@ -1,3 +1,4 @@
+import os
 from airflow import DAG
 from airflow.operators.python import PythonOperator
 from airflow.providers.postgres.hooks.postgres import PostgresHook
@@ -8,7 +9,9 @@ import ast
 import json
 import logging
 
+
 logger = logging.getLogger(__name__)
+
 
 default_args = {
     'owner': 'admin',
@@ -16,6 +19,62 @@ default_args = {
     'retries': 1,
     'retry_delay': timedelta(minutes=1),
 }
+
+def initialize_database():
+    """
+    Checks if the required tables exist in the database.
+    If not, reads the bdd.sql script and executes it to create the schema.
+    """
+    hook = PostgresHook(postgres_conn_id='postgres_default')
+    
+    # Tables to check
+    required_tables = ['weather_data', 'ingestion_log']
+    
+    check_query = """
+        SELECT table_name 
+        FROM information_schema.tables 
+        WHERE table_schema = 'public' AND table_name = ANY(%s);
+    """
+    
+    # Initialize variables for the finally block
+    conn = None
+    cursor = None
+    
+    try:
+        conn = hook.get_conn()
+        cursor = conn.cursor()
+        
+        cursor.execute(check_query, (required_tables,))
+        existing_tables = [row[0] for row in cursor.fetchall()]
+        
+        if len(existing_tables) < len(required_tables):
+            logger.info("Required tables missing. Initializing database from script...")
+            
+            script_path = os.path.join(os.path.dirname(__file__), 'bdd.sql')
+            
+            if os.path.exists(script_path):
+                with open(script_path, 'r') as f:
+                    sql_script = f.read()
+                
+                cursor.execute(sql_script)
+                conn.commit()
+                logger.info("Database tables created successfully.")
+            else:
+                logger.error(f"Error: SQL script not found at {script_path}")
+                raise FileNotFoundError(f"Missing {script_path}")
+        else:
+            logger.info("Database tables already exist. Skipping initialization.")
+            
+    except Exception as e:
+        logger.error(f"An error occurred during database initialization: {e}")
+        if conn:
+            conn.rollback()
+        raise
+    finally:
+        if cursor:
+            cursor.close()
+        if conn:
+            conn.close()
 
 CITIES = [
     {"name": "Paris", "lat": 48.8566, "lon": 2.3522},
@@ -209,6 +268,11 @@ with DAG(
         )
     },
 ) as dag:
+    
+    run_initialization = PythonOperator(
+            task_id='create_tables_if_missing',
+            python_callable=initialize_database
+    )
         
     t_fetch = PythonOperator(
         task_id='fetch_cities_weather',
